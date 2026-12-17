@@ -12,42 +12,50 @@ at least 8 trades and at most 25% drawdown. The strategy therefore has to be
 invested early enough not to lag a rally, yet able to step aside in a slide:
 
   - Starter book: on the first tradable bar it buys every priced symbol at an
-    equal 12% of equity (84% invested for a seven-symbol universe), keeping
-    cash to add to early winners without having to sell first.
-  - Rotation: from bar 4, then every 6 bars, each symbol is scored by its
+    equal 8% of equity (56% invested for a seven-symbol universe), keeping
+    cash to add to early winners without having to sell first. Local replay
+    on the dev window showed a fuller starter book and faster rotation both
+    lose to fees and whipsaw, so the bot starts measured and trades rarely.
+  - Rotation: from bar 8, then every 18 bars, each symbol is scored by its
     volatility-adjusted drift -- a weighted blend of 6h/12h/24h log momentum
-    per hour, divided by realised hourly volatility -- and gated by an
-    EMA(6) over EMA(18) trend check. Only positive, up-trending symbols earn
-    a target weight, in proportion to score.
+    per hour (longer horizons weighted most), divided by realised hourly
+    volatility to the 1.5 power so wild names cannot outrank steady
+    climbers on noise -- and gated by an EMA(6) over EMA(18) trend check.
+    Up-trending symbols share the exposure equally; equal weights beat
+    score-proportional ones in local replay, which concentrated in the
+    noisiest bounce.
   - Volatility sizing: a symbol's weight is capped so its hourly volatility
     contribution stays near 0.25% of equity, and never above 24% (inside the
-    25% harness weight cap). Total exposure scales with breadth: the more
-    symbols trend up, the more of the book is invested (up to 96%); when
+    25% harness weight cap). Total exposure follows the market's own 12h
+    momentum and breadth: near-full (94-97%) while the universe rises,
+    roughly half in a mild slide, about a third in a steep one. When
     nothing trends up it holds only a small defensive slice of the two
-    least-bad, lowest-volatility names and keeps the rest in cash.
+    least-bad names and keeps the rest in cash.
   - Risk exits, checked every bar: a position worth 6% under its cost is
-    sold outright and the symbol sits out 12 bars; a position that falls 9%
+    sold outright and the symbol sits out 12 bars; a position that falls 8%
     from its peak close while short-term momentum is negative is also sold.
   - Rebalancing is lazy on purpose (fees plus slippage cost roughly 15 bps a
-    side): trades only fire when a weight is at least ~2.5% of equity away
-    from target. Sell proceeds cannot fund buys in the same reply, so buys
-    toward a standing target continue on later bars as cash lands. If fills
-    are still short of the 8-trade guardrail late in the window, the
-    rebalance band tightens so the bot trades enough to qualify.
+    side): sells only fire when a weight is at least 6.5% of equity above
+    target, buys when at least 3% below it, so exposure is topped up
+    without churn. Sell proceeds cannot fund buys in the same reply, so
+    buys toward a standing target continue on later bars as cash lands. If
+    fills are still short of the 8-trade guardrail late in the window, the
+    sell band tightens so the bot trades enough to qualify.
 """
 
 import json
 import math
 import sys
 
-STARTER_WEIGHT = 0.12          # per symbol on the first tradable bar
+STARTER_WEIGHT = 0.08          # per symbol on the first tradable bar
 MAX_WEIGHT = 0.24              # under the harness 25% cap
 VOL_BUDGET = 0.0025            # target hourly vol contribution per position
-FIRST_ROTATION = 4             # first bar with enough history to rotate
-ROTATION_EVERY = 6             # bars between target recomputations
-REBALANCE_BAND = 0.025         # min weight gap (of equity) worth trading
+FIRST_ROTATION = 8             # first bar with enough history to rotate
+ROTATION_EVERY = 18            # bars between target recomputations
+REBALANCE_BAND = 0.065         # min excess weight (of equity) worth selling
+BUY_BAND = 0.03                # min deficit weight worth buying toward
 STOP_LOSS = 0.94               # sell when value <= 94% of cost
-TRAILING_STOP = 0.91           # sell when close <= 91% of peak close
+TRAILING_STOP = 0.92           # sell when close <= 92% of peak close
 COOLDOWN_BARS = 12             # sit-out after a stop-loss
 BUY_SLIPPAGE_BPS = 200
 SELL_SLIPPAGE_BPS = 250
@@ -90,7 +98,7 @@ def score_symbol(closes):
     """
     vol = realised_vol(closes)
     parts = []
-    for hours, weight in ((6, 0.5), (12, 0.3), (24, 0.2)):
+    for hours, weight in ((6, 0.25), (12, 0.35), (24, 0.4)):
         mom = momentum(closes, hours)
         if mom is not None:
             parts.append((weight, mom / hours))
@@ -104,7 +112,7 @@ def score_symbol(closes):
     fast = ema_series(closes, 6)
     slow = ema_series(closes, 18)
     trending = fast > slow or (momentum(closes, 12) or 0.0) > 0.0
-    return drift / vol, trending, vol
+    return drift / (vol ** 1.5), trending, vol
 
 
 class Bot:
@@ -156,15 +164,26 @@ class Bot:
                 continue
             score, trending, vol = score_symbol(closes)
             scored.append((symbol, score, trending, vol))
-        winners = [row for row in scored if row[1] > 0.0 and row[2]]
+        winners = [row for row in scored if row[2] and row[1] > -0.15]
         targets = {}
         if winners:
-            # Breadth sets exposure: a broad rally deserves a full book, a
+            # Market momentum and breadth set exposure: a rising universe
+            # deserves a near-full book, a sliding one mostly cash, and a
             # lone climber only a measured bet.
-            exposure = min(0.96, 0.45 + 0.13 * len(winners))
-            total_score = sum(row[1] for row in winners)
+            moms = [momentum(self.closes[s], 12) or 0.0
+                    for s in self.symbols if len(self.closes[s]) > 12]
+            mkt = sum(moms) / len(moms) if moms else 0.0
+            if mkt > 0.005:
+                exposure = 0.97
+            elif mkt > 0.0:
+                exposure = 0.94
+            elif mkt > -0.01:
+                exposure = 0.55
+            else:
+                exposure = 0.35
+            exposure = min(exposure, 0.45 + 0.15 * len(winners))
             for symbol, score, _trend, vol in winners:
-                weight = exposure * score / total_score
+                weight = exposure / len(winners)
                 weight = min(weight, MAX_WEIGHT, VOL_BUDGET / vol)
                 targets[symbol] = weight
             # Redistribute what the caps clipped, once, to uncapped winners.
@@ -181,7 +200,7 @@ class Bot:
             defensive = sorted(scored, key=lambda row: (row[1], -row[3]),
                                reverse=True)[:2]
             for symbol, _score, _trend, vol in defensive:
-                targets[symbol] = min(0.10, VOL_BUDGET / vol)
+                targets[symbol] = min(0.06, VOL_BUDGET / vol)
         self.targets = targets
 
     # -- per-bar decision ----------------------------------------------------
@@ -296,7 +315,7 @@ class Bot:
             deficit = int(target * equity) - current
             room = self.caps["max_weight_bps"] * equity // 10000 - current
             spend = min(deficit, room, cash)
-            if deficit > band * equity and spend >= self.min_notional:
+            if deficit > BUY_BAND * equity and spend >= self.min_notional:
                 orders.append(self.buy_order(symbol, spend))
                 cash -= spend
                 if qty == 0:
